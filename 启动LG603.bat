@@ -20,7 +20,7 @@ if errorlevel 1 (
 exit /b 0
 
 :elevated
-cd /d "%~dp0pkg\LG-603"
+cd /d "D:\HandLink\pkg\LG-603"
 if not exist "LG-603.exe" (
   echo [ERROR] LG-603.exe not found.
   pause

@@ -88,6 +88,20 @@ python -m handlink mic                       # 列麦克风（不连服务）
 python -m handlink mic --test --seconds 2    # 试录 2 秒，看峰值
 ```
 
+### 3.1 桌面控制台（可选，PySide6）
+
+双击仓库根目录的 `启动HandLink控制台.bat`。脚本会自己挑解释器：优先用项目里的
+`.venv`，没有就问你一句，自动建环境并把 PySide6、opencv 装上（不动系统 Python）。
+命令行起也行：`.venv\Scripts\python.exe -m desktop`。它负责起停服务、
+自动探测 CAN / 协作臂，看日志，并且把日常控制都放在首页：协作臂的速度倍率 / 使能 /
+归位 / 停止 / 拖动示教 / 清报警，灵巧手的快捷动作，四张状态卡和最近输出。
+手部控制、摄像头、三维机械臂各自有独立页面，全部原生 Qt 控件，三维用
+`QOpenGLWidget` 直接渲染厂家 STL 和整个工位（桌面 / 护栏 / 相机立柱 / 操作员 / 禁入区），
+不依赖浏览器。臂的自动动作统一限速 30%、大跨度关节会拆段、下发前先检查报警 / 使能 /
+拖动模式，每条指令都写进日志。魔方视觉暂时从客户端下线（网页 `/vision` 仍在），
+启动也不再自动拉起浏览器——要对照网页就点右上角的「网页版」。
+依赖安装和已知限制见 `desktop/README.md`。
+
 ## 4. 网页演示
 
 ```bash
@@ -724,3 +738,14 @@ python -m unittest tests.test_pick_realistic -v    # 抓取在「会卡住」的
 `test_pick_realistic`(6) + `test_service_sim_arm`(4) + `test_service_virtual_dobot`(4) +
 `test_faults`(11)。一键自检（仿真 vs 真机数字对照）：`python scripts/sim_report.py`。
 
+
+## 12. 许可证
+
+**GPL-3.0**，全文见 [LICENSE](LICENSE)。
+
+选它的原因很实际：桌面控制台用了 **PySide6-Fluent-Widgets**，这个库是 GPLv3，
+把界面和这套控制栈一起分发时整体就必须是 GPLv3。对社团内部使用没有任何限制——
+拷走、修改、装在自己机器上都行；只有再分发时要把源码一起给。
+
+其余依赖都兼容：PySide6 是 LGPLv3（动态链接），three.js 是 MIT，
+OpenCV 是 Apache-2.0，MediaPipe 是 Apache-2.0。

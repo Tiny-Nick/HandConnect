@@ -30,6 +30,13 @@ build/
 handlink-plugin/python/site-packages/
 node_modules/
 
+# ===== 桌面控制台（本机配置与日志）=====
+desktop/config.json
+desktop/logs/
+
+# ===== 本地工作数据（记忆 / 会话，不进仓库）=====
+.workbuddy/
+
 # ===== 编辑器 / 系统 =====
 .DS_Store
 Thumbs.db

@@ -26,6 +26,7 @@ handlink-plugin/     DSH Web UI 插件（包装上面这套，供桌面端调用
 scripts/            一次性脚本 / 真机操作 / 仿真报告
 tests/              522 条回归
 docs/               设计文档与实测记录（现状.md 是所有数字的出处）
+desktop/            桌面控制台（PySide6 + Fluent，可选；见 desktop/README.md）
 demo/               演示脚本与录制样本
 pkg/                厂家原始资料（手册、CAN 头文件、jar）—— 大，见下
 ```

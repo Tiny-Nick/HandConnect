@@ -83,6 +83,9 @@ class App:
         self.arm_sim_joints: List[float] = [0.0] * 6
         # 使能/下使能要开 29999 的短连接，串行化，避免两个请求同时抢控制权
         self._arm_lock = threading.Lock()
+        # 停止标记：/arm/stop 置位，分段落的下发在每段之间检查，避免"停了一段
+        # 又自己接着走下一段"。
+        self._arm_stop = threading.Event()
         # 手腕走线防缠：J4/J6 的累计扭转和等效角选择（见 cable.py）
         self.cable = cable_mod.TwistGuard()
         # 示教时存下来的绝对姿态（见 arm_poses.py），和防缠/组动作都无关
@@ -624,6 +627,180 @@ class App:
                     "mode": after["mode"], "mode_name": after["mode_name"],
                     "enabled": bool(after["enabled"])}
 
+    # -- 安全动作 ---------------------------------------------------------
+    def clamp_speed(self, percent: Optional[float]) -> float:
+        """把请求的速度倍率夹进安全区间（1~``MOTION_SPEED_CAP``）。"""
+        if percent in (None, ""):
+            return arm_mod.SAFE_SPEED_FACTOR
+        try:
+            pct = float(percent)
+        except (TypeError, ValueError):
+            return arm_mod.SAFE_SPEED_FACTOR
+        return max(1.0, min(pct, arm_mod.MOTION_SPEED_CAP))
+
+    def _prepare_motion(self, robot: Any) -> Optional[Dict[str, Any]]:
+        """自动动作前统一压一次速度。返回 None 表示压好了，否则是拒绝原因。
+
+        控制器里的 SpeedFactor 是**跨会话保留**的：原厂软件调过 100%，我们这边
+        只读状态是看不出来的（``/arm/state`` 的 speed_scaling 也要臂在动才刷新）。
+        所以每次自动动作都显式重设一次，宁可多一条指令，也不能让归位全速冲出去。
+        """
+        try:
+            described = arm_feed.describe(self.arm_feed.snapshot())
+        except arm_feed.FeedbackError:
+            described = {}
+            now = 0.0
+        else:
+            now = float(described.get("speed_scaling") or 0.0)
+
+        if described:
+            # 报警状态下发任何运动都会被控制器拒掉，还会顺手把使能掉下来
+            # （用户看到的"短暂的执行中后变回下使能"）。先拦在自己这边。
+            if described.get("error"):
+                return {"ok": False,
+                        "reason": f"控制器有报警 {described['error']}，先清报警再动"}
+            if not described.get("enabled"):
+                return {"ok": False, "reason": "臂当前是下使能状态，先点「使能」"}
+            # MovJ 在拖动模式下会被拒；顺手退出来，比让用户自己去切模式强
+            if int(described.get("mode") or 0) == 6:
+                try:
+                    robot.stop_drag()
+                    self._arm_log("退出了拖动示教（运动指令在拖动模式下会被拒）")
+                    now = 0.0
+                except arm_mod.ArmError as exc:
+                    self._arm_log(f"退出拖动示教失败：{exc}")
+                    return {"ok": False, "reason": f"还在拖动模式里：{exc}"}
+
+        if 0.0 < now <= arm_mod.MOTION_SPEED_CAP:
+            return None
+        try:
+            robot.speed_factor(arm_mod.SAFE_SPEED_FACTOR)
+            self._arm_log(f"速度因子 {now:.0f}% → {arm_mod.SAFE_SPEED_FACTOR:.0f}%")
+        except arm_mod.ArmError as exc:
+            self._arm_log(f"降速失败：{exc}")
+            return {"ok": False, "reason": f"速度因子压不下来：{exc}"}
+        return None
+
+    def arm_speed(self, percent: Optional[float] = None) -> Dict[str, Any]:
+        """``POST /arm/speed``：设置速度倍率（%）。
+
+        自动动作另有硬上限 ``MOTION_SPEED_CAP``；这里更严格，超过就直接夹住并
+        在回复里说明，免得用户以为设了 80 就真的是 80。
+        """
+        if not self._arm_live():
+            return {"ok": False, "online": False,
+                    "error": "真机不在线（30004 没有数据）"}
+        want = None if percent in (None, "") else float(percent)
+        pct = self.clamp_speed(want)
+        robot = self._robot()
+        try:
+            robot.connect()
+            applied = robot.speed_factor(pct)
+        except (arm_mod.ArmError, ValueError) as exc:
+            return {"ok": False, "online": True, "error": str(exc)}
+        finally:
+            robot.close()
+        out: Dict[str, Any] = {"ok": True, "online": True, "speed": applied}
+        if want is not None and abs(float(want) - applied) > 0.5:
+            out["note"] = (f"已从 {float(want):.0f}% 夹到 {applied:.0f}%"
+                           f"（安全上限 {arm_mod.MOTION_SPEED_CAP:.0f}%）")
+        return out
+
+    def arm_stop(self) -> Dict[str, Any]:
+        """``POST /arm/stop``：软急停。发 ``Stop()`` 让当前运动立刻停住。
+
+        这不是硬件急停——真急停请拍下示教器/外部急停按钮。软件停只保证
+        「这条指令之后不再往下走」，用来在误操作时抢时间。
+        """
+        if not self._arm_live():
+            return {"ok": False, "online": False,
+                    "error": "真机不在线（30004 没有数据）"}
+        self._arm_stop.set()
+        robot = self._robot()
+        try:
+            robot.connect()
+            robot.stop()
+        except arm_mod.ArmError as exc:
+            self._arm_log(f"停止失败：{exc}")
+            return {"ok": False, "online": True, "error": str(exc)}
+        finally:
+            robot.close()
+        self._arm_log("已发送 Stop()")
+        return {"ok": True, "online": True, "note": "已发送 Stop()，臂应立刻停住"}
+
+    def arm_clear(self) -> Dict[str, Any]:
+        """``POST /arm/clear``：清报警。
+
+        ``ClearError()`` 在「不持有控制权」或「控制源不在 TCP」时会被控制器拒掉
+        （回 -1）。所以第一次失败就补一次 ``RequestControl()`` 再清；两次都失败
+        就把控制器的原话带回去，而不是让用户瞎猜。
+
+        某些报警（碰撞/安全回路）必须人工排除后才会消失，这里会如实说清楚。
+        """
+        if not self._arm_live():
+            return {"ok": False, "online": False,
+                    "error": "真机不在线（30004 没有数据）"}
+        with self._arm_lock:
+            try:
+                before = arm_feed.describe(self.arm_feed.snapshot())
+            except arm_feed.FeedbackError as exc:
+                return {"ok": False, "online": False, "error": str(exc)}
+            if not before["error"]:
+                self._arm_log("清报警：当前没有报警")
+                return {"ok": True, "online": True, "already": True,
+                        "mode_name": before["mode_name"],
+                        "note": "当前没有报警"}
+            self._arm_log(f"清报警：控制器报 {before['error']}（模式 {before['mode_name']}）")
+            attempts: List[str] = []
+            robot = self._robot()
+            try:
+                robot.connect()
+                for label, prepare in (("ClearError", False), ("接手控制后 ClearError", True)):
+                    try:
+                        if prepare:
+                            robot.take_control()
+                        robot.clear_error()
+                        attempts.append(f"{label}: 已发送")
+                    except arm_mod.ArmError as exc:
+                        attempts.append(f"{label}: {exc}")
+                        continue
+                    cleared = self._wait_arm_cleared(timeout=2.5)
+                    if cleared:
+                        try:
+                            now = arm_feed.describe(self.arm_feed.snapshot())
+                        except arm_feed.FeedbackError:
+                            now = before
+                        self._arm_log(f"清报警成功（{attempts[-1]}）")
+                        return {"ok": True, "online": True, "cleared": True,
+                                "before": before["error"], "attempts": attempts,
+                                "mode_name": now["mode_name"]}
+            except arm_mod.ArmError as exc:
+                attempts.append(f"连接: {exc}")
+            finally:
+                robot.close()
+            try:
+                after = arm_feed.describe(self.arm_feed.snapshot())
+            except arm_feed.FeedbackError:
+                after = before
+            hint = ("控制器仍报 %d。这类报警通常要人工排除（碰撞物挪开、"
+                    "急停/安全门复位、示教器上确认）后才会消；"
+                    "必要时在原厂软件里切到「在线模式」清一次日志再切回 TCP。"
+                    % after["error"]) if after["error"] else ""
+            return {"ok": False, "online": True, "before": before["error"],
+                    "error": after["error"], "attempts": attempts,
+                    "mode_name": after["mode_name"], "hint": hint}
+
+    def _wait_arm_cleared(self, timeout: float = 2.5) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if not arm_feed.describe(self.arm_feed.snapshot())["error"]:
+                    return True
+            except arm_feed.FeedbackError:
+                pass
+            time.sleep(0.15)
+        return False
+
     # -- 保存的姿态 -------------------------------------------------------
     def arm_pose_list(self) -> Dict[str, Any]:
         """``GET /arm/poses``：已存的姿态（含文件路径，页面直接显示）。"""
@@ -747,6 +924,58 @@ class App:
         })
         return out
 
+    # ------------------------------------------------------------ 关节安全
+    #: 目标离限位小于这个角度就认为"贴边"。控制器会因为"规划位置接近限位"
+    #: 直接报错（错误码 75），所以宁可在我们这边先拦下来，并把话说清楚。
+    ARM_LIMIT_MARGIN = 6.0
+    #: 单段 MovJ 的关节跨度上限。超过 180° 时控制器会按"最短路径"走，方向
+    #: 可能和我们想的相反（J6 从 -357.9 回 0 就会被它转去 -360 而报警）。
+    #: 拆成 ≤150° 的段，方向就是确定的。
+    ARM_STAGE_STEP = 150.0
+
+    def _arm_log(self, text: str) -> None:
+        """把臂的每条指令写进服务输出，桌面端会收到「日志」页里。"""
+        print(f"[arm] {text}", flush=True)
+
+    def _stage_split(self, start: Sequence[float],
+                     targets: Sequence[Sequence[float]]) -> List[List[float]]:
+        """把大跨度的关节指令拆成若干段，每段最大 ``ARM_STAGE_STEP`` 度。"""
+        out: List[List[float]] = []
+        cur = [float(v) for v in start]
+        for target in targets:
+            tgt = [float(v) for v in target]
+            for _ in range(16):                   # 防御：最多拆 16 段
+                gap = max(abs(t - c) for t, c in zip(tgt, cur))
+                if gap <= self.ARM_STAGE_STEP:
+                    break
+                frac = self.ARM_STAGE_STEP / gap
+                cur = [c + (t - c) * frac for t, c in zip(tgt, cur)]
+                out.append(list(cur))
+            out.append(tgt)
+            cur = tgt
+        return out
+
+    def _limit_risk(self, current: Sequence[float],
+                    target: Sequence[float]) -> Optional[Dict[str, Any]]:
+        """目标是不是贴着关节限位（按控制器会走的"最短路径"判断）。"""
+        margin = self.ARM_LIMIT_MARGIN
+        for i, (c, t, (lo, hi)) in enumerate(zip(current, target, kin.JOINT_LIMITS)):
+            delta = (float(t) - float(c) + 180.0) % 360.0 - 180.0
+            end = float(c) + delta
+            if end < lo + margin or end > hi - margin:
+                return {
+                    "ok": False,
+                    "reason": (f"J{i + 1} 从 {float(c):+.1f}° 去 {float(t):+.1f}° 时，"
+                               f"控制器走最短路径会到 {end:+.1f}°，离限位 "
+                               f"[{lo:+.0f}, {hi:+.0f}] 只剩 "
+                               f"{min(end - lo, hi - end):.1f}°，会直接报"
+                               "「规划位置接近限位」。先把这一轴往中间转开"
+                               "（拖动示教或示教器），再下发。"),
+                    "joint": i + 1, "target": round(float(t), 3),
+                    "limit": [lo, hi],
+                }
+        return None
+
     def _arm_gate(self, current: List[float], target: List[float],
                   force: bool = False,
                   unwind: bool = False) -> Tuple[Optional[List[float]], Dict[str, Any]]:
@@ -764,6 +993,11 @@ class App:
         info["cable"] = {**self.cable.state(), "notes": cable_notes}
         if cable_blocked:
             info["error"] = "；".join(cable_notes) or "手腕扭转会超过上限"
+            return None, info
+        risk = self._limit_risk(current, planned)
+        if risk is not None and not force:
+            info["error"] = str(risk["reason"])
+            info["limit_risk"] = risk
             return None, info
         # 安全校验用「静态工位 + 相机现在看到的物体」，不是写死的 CELL。
         path = cell_mod.check_path(current, planned, cell=self.scene.cell())
@@ -830,24 +1064,49 @@ class App:
             return result
 
         current = [float(v) for v in arm_feed.describe(self.arm_feed.snapshot())["joints"]]
-        planned, info = self._arm_gate(current, clamped, force=force)
-        for key in ("cable", "clearance", "scene"):
-            if key in info:
-                result[key] = info[key]
-        if planned is None:
-            result.update({"ok": False, "reason": info.get("error", "安全闸门拒绝")})
-            return result
+        self._arm_log(f"下发请求 当前 {[round(v, 1) for v in current]} → "
+                      f"目标 {[round(v, 1) for v in clamped]}")
 
+        self._arm_stop.clear()
         robot = self._robot()
         try:
             robot.connect()
-            robot.move_joints(planned, wait=True, timeout=timeout)
+            slowed = self._prepare_motion(robot)
+            if slowed:
+                result.update(slowed)
+                self._arm_log(f"下发中止：{slowed.get('reason')}")
+                return result
+
+            cursor = current
+            stages = self._stage_split(current, [clamped])
+            result["stages"] = len(stages)
+            for index, stage in enumerate(stages, 1):
+                if self._arm_stop.is_set():
+                    result.update({"ok": False, "reason": "已被停止", "stages_done": index - 1})
+                    self._arm_log("下发被 Stop 打断")
+                    return result
+                planned, info = self._arm_gate(cursor, stage, force=force)
+                for key in ("cable", "clearance", "scene"):
+                    if key in info:
+                        result[key] = info[key]
+                if planned is None:
+                    reason = info.get("error", "安全闸门拒绝")
+                    result.update({"ok": False, "reason": reason})
+                    self._arm_log(f"第 {index}/{len(stages)} 段被拦：{reason}")
+                    return result
+                robot.move_joints(planned, wait=True, timeout=timeout)
+                self._arm_log(f"第 {index}/{len(stages)} 段已下发 "
+                              f"{[round(v, 1) for v in planned]}")
+                cursor = planned
+
             result["moved"] = True
-            result["joints"] = [round(v, 3) for v in planned]
+            result["joints"] = [round(v, 3) for v in cursor]
             result["pose"] = [round(v, 3) for v in robot.pose()]
+            self._arm_log(f"下发完成 实际 {[round(v, 1) for v in cursor]}")
         except arm_mod.ArmError as exc:
             result["ok"] = False
             result["error"] = str(exc)
+            self._arm_log(f"下发失败：{exc}")
         finally:
             robot.close()
         return result
@@ -933,6 +1192,8 @@ class App:
 
         if not apply:
             out["reason"] = "preview（臂只动模型，手按仿真总线记录）"
+            self._arm_log(f"归位预览 当前 {[round(v, 1) for v in current]}，"
+                          f"规划 {plan.get('plan')}")
             if plan.get("plan") != "direct":
                 out["note"] = "真机下发时会走 %d 段（先垂直抬起再回高位）" % len(plan["stages"])
             return out
@@ -942,25 +1203,48 @@ class App:
             out.update(denied)
             return out
 
+        self._arm_stop.clear()
         robot = self._robot()
         done = 0
         try:
             robot.connect()
+            slowed = self._prepare_motion(robot)
+            if slowed:
+                out.update(slowed)
+                return out
+            # 规划出来的段可能一次跨 300°+（J6 累计转过一整圈）。直接下发时
+            # 控制器会按最短路径走，方向和我们想的相反，还会撞上限位报警
+            # （2026-11-30 实测：J6 -357.9 → 0，控制器规划到 -357.9 报错误码 75）。
+            # 拆成 ≤150° 的小段，每一段的短路径就是我们想走的方向。
+            stages = self._stage_split(current, plan["stages"])
+            out["stages"] = [[round(v, 3) for v in s] for s in stages]
+            self._arm_log(
+                f"归位 起点 {[round(v, 1) for v in current]} → 目标 "
+                f"{[round(v, 1) for v in home]}，共 {len(stages)} 段"
+                + (f"（J6 解缠：{current[5]:.1f}° → {home[5]:.1f}°）"
+                   if abs(current[5] - home[5]) > 180 else ""))
             cursor = current
-            for stage in plan["stages"]:
+            for index, stage in enumerate(stages, 1):
+                if self._arm_stop.is_set():
+                    out.update({"ok": False, "reason": "已被停止", "stages_done": done})
+                    self._arm_log(f"归位被 Stop 打断（做完 {done}/{len(stages)} 段）")
+                    break
                 planned, info = self._arm_gate(cursor, stage, force=force, unwind=True)
                 out["cable"] = info.get("cable")
                 if planned is None:
-                    out.update({"ok": False,
-                                "reason": info.get("error", "安全闸门拒绝"),
-                                "stages_done": done})
+                    reason = info.get("error", "安全闸门拒绝")
+                    out.update({"ok": False, "reason": reason, "stages_done": done})
+                    self._arm_log(f"归位第 {index}/{len(stages)} 段被拦：{reason}")
                     break
                 robot.move_joints(planned, wait=True, timeout=timeout)
+                self._arm_log(f"归位第 {index}/{len(stages)} 段 "
+                              f"{[round(v, 1) for v in planned]}")
                 cursor = planned
                 done += 1
             else:
                 out["moved"] = True
                 out["stages_done"] = done
+                self._arm_log("归位完成")
         except arm_mod.ArmError as exc:
             out.update({"ok": False, "error": str(exc), "stages_done": done})
         finally:
@@ -1007,8 +1291,7 @@ class App:
         if not plan.get("ok"):
             return plan
 
-        pct = float(speed) if speed not in (None, "") else arm_mod.SAFE_SPEED_FACTOR
-        pct = max(1.0, min(100.0, pct))
+        pct = self.clamp_speed(speed)
         joints = [list(s["joints"]) for s in plan["steps"]]
         out: Dict[str, Any] = {
             "ok": True,
@@ -1281,8 +1564,7 @@ class App:
             return {"ok": False, "error": str(exc)}
         issues = arm_actions.validate(moves)
         errors = [i["message"] for i in issues if i["level"] == "error"]
-        pct = float(speed) if speed not in (None, "") else arm_mod.SAFE_SPEED_FACTOR
-        pct = max(1.0, min(100.0, pct))
+        pct = self.clamp_speed(speed)
         out: Dict[str, Any] = {
             "ok": not errors,
             "action": name,
@@ -1306,6 +1588,7 @@ class App:
             out.update(denied)
             return out
 
+        self._arm_stop.clear()
         robot = self._robot()
         done: List[Dict[str, Any]] = []
         min_mm: Optional[float] = None
@@ -1314,6 +1597,10 @@ class App:
             robot.connect()
             robot.speed_factor(pct)
             for i, move in enumerate(moves, 1):
+                if self._arm_stop.is_set():
+                    out.update({"ok": False, "error": "已被停止", "steps_done": done})
+                    self._arm_log(f"组动作被 Stop 打断（做完 {len(done)} 段）")
+                    break
                 current = self._arm_now()
                 planned, info = self._arm_gate(current, move.joints, force=force)
                 if planned is None:
@@ -1962,6 +2249,21 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(on, str):
                 on = on.strip().lower() in ("1", "true", "yes", "on")
             result = app.arm_drag(bool(on))
+            code = 200 if result.get("ok") else (503 if not result.get("online", True) else 422)
+            return self._send(code, result)
+
+        if path == "/arm/speed":
+            result = app.arm_speed(data.get("speed"))
+            code = 200 if result.get("ok") else (503 if not result.get("online", True) else 422)
+            return self._send(code, result)
+
+        if path == "/arm/stop":
+            result = app.arm_stop()
+            code = 200 if result.get("ok") else (503 if not result.get("online", True) else 422)
+            return self._send(code, result)
+
+        if path == "/arm/clear":
+            result = app.arm_clear()
             code = 200 if result.get("ok") else (503 if not result.get("online", True) else 422)
             return self._send(code, result)
 
