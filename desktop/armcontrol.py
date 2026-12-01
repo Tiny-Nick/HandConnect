@@ -284,8 +284,10 @@ class ArmControlPanel(SimpleCardWidget):
         if not self.active:
             self.notice.emit("服务没在运行。", False)
             return
-        self.client.post("/arm/stop", {}, "stop", timeout=6.0)
-        self.notice.emit("已发送停止指令。", True)
+        # 服务端要开一次 29999（运动线程每段都会 close，但有几毫秒窗口），
+        # 所以超时给宽一点；成败由响应统一回报，别先报"已发送"。
+        self.btnStop.setEnabled(False)
+        self.client.post("/arm/stop", {}, "stop", timeout=15.0)
 
     def clear_alarm(self) -> None:
         self._post("/arm/clear", {}, "clear", timeout=14.0)

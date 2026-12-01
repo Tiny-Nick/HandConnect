@@ -150,7 +150,7 @@ class FingerRow(QWidget):
         self.motor = motor
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
-        self._debounce.setInterval(140)
+        self._debounce.setInterval(70)
         self._debounce.timeout.connect(self._emit)
 
         row = QHBoxLayout(self)
@@ -551,11 +551,13 @@ class HandPage(QWidget):
         if not self._pose_pending:
             self._pose_busy = False
             return
-        motor_id, angle = next(iter(self._pose_pending.items()))
-        del self._pose_pending[motor_id]
+        # 一次把攒下的手指全发走。以前是一根一根发，六根手指就是六个来回，
+        # 最后那根要等三百多毫秒，看起来就是"拖了没反应"。
+        motors = {str(mid): {"angle": ang} for mid, ang in self._pose_pending.items()}
+        self._pose_pending.clear()
         self._pose_busy = True
-        body = {"motors": {str(motor_id): {"angle": angle}}, "reason": "native"}
-        self.client.post("/pose", body, tag="pose", timeout=10.0)
+        self.client.post("/pose", {"motors": motors, "reason": "native"},
+                         tag="pose", timeout=10.0)
 
     def _send_stop(self) -> None:
         if self.active:

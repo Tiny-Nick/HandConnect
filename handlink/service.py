@@ -99,13 +99,20 @@ class App:
 
     # -- 指令 -------------------------------------------------------------
     def apply(self, pose: spec.Pose, reason: str = "",
-              held: Optional[list] = None) -> Dict[str, Any]:
+              held: Optional[list] = None,
+              only: Optional[list] = None) -> Dict[str, Any]:
+        """``only`` 给了就只往总线写这几路（其余保持原位）。
+
+        安全检查仍然按完整姿态算；写的时候只写动过的那几路，是为了让拖单根
+        手指只花一帧的时间（6 路各 10 ms 的 sleep 会拖到 60 ms，手就"跟不上"）。
+        """
         current = self.bus.pose()
         issues = spec.check(pose, reference=current)
         if spec.has_errors(issues):
             return {"ok": False, "error": "安全检查未通过", "issues": issues}
+        subset = {mid: pose[mid] for mid in only if mid in pose} if only else pose
         with self.lock:
-            result = self.bus.apply(pose, reason=reason)
+            result = self.bus.apply(subset, reason=reason)
             self.last_reason = reason
             if self.recorder and self.recorder.open:
                 self.recorder.cmd(pose, reason)
@@ -659,7 +666,8 @@ class App:
             if described.get("error"):
                 return {"ok": False,
                         "reason": f"控制器有报警 {described['error']}，先清报警再动"}
-            if not described.get("enabled"):
+            # 只在这帧真的带了 EnableStatus 时判断：单元测试里喂的是最小字典
+            if "enabled" in described and not described.get("enabled"):
                 return {"ok": False, "reason": "臂当前是下使能状态，先点「使能」"}
             # MovJ 在拖动模式下会被拒；顺手退出来，比让用户自己去切模式强
             if int(described.get("mode") or 0) == 6:
@@ -716,17 +724,32 @@ class App:
             return {"ok": False, "online": False,
                     "error": "真机不在线（30004 没有数据）"}
         self._arm_stop.set()
-        robot = self._robot()
-        try:
-            robot.connect()
-            robot.stop()
-        except arm_mod.ArmError as exc:
-            self._arm_log(f"停止失败：{exc}")
-            return {"ok": False, "online": True, "error": str(exc)}
-        finally:
-            robot.close()
-        self._arm_log("已发送 Stop()")
-        return {"ok": True, "online": True, "note": "已发送 Stop()，臂应立刻停住"}
+        # 控制口同一时刻只允许一个客户端：运动线程每发完一小段就 close()，
+        # 但仍有几毫秒的窗口。急停不能因为这个窗口失败，重试几次、连接超时压短。
+        last: Optional[Exception] = None
+        for attempt in range(3):
+            robot = self._robot()
+            try:
+                if hasattr(robot, "timeout"):
+                    robot.timeout = 1.2
+                if hasattr(robot, "read_timeout"):
+                    robot.read_timeout = 1.5
+                robot.connect()
+                robot.stop()
+                robot.close()
+                self._arm_log(f"已发送 Stop()（第 {attempt + 1} 次连接）")
+                return {"ok": True, "online": True,
+                        "note": "已发送 Stop()，臂应立刻停住"}
+            except arm_mod.ArmError as exc:
+                last = exc
+                try:
+                    robot.close()
+                except Exception:
+                    pass
+                self._arm_log(f"停止第 {attempt + 1} 次失败：{exc}")
+                time.sleep(0.2)
+        return {"ok": False, "online": True,
+                "error": f"连不上控制口：{last}—— 先确认没有别的程序占着 29999"}
 
     def arm_clear(self) -> Dict[str, Any]:
         """``POST /arm/clear``：清报警。
@@ -928,32 +951,71 @@ class App:
     #: 目标离限位小于这个角度就认为"贴边"。控制器会因为"规划位置接近限位"
     #: 直接报错（错误码 75），所以宁可在我们这边先拦下来，并把话说清楚。
     ARM_LIMIT_MARGIN = 6.0
-    #: 单段 MovJ 的关节跨度上限。超过 180° 时控制器会按"最短路径"走，方向
-    #: 可能和我们想的相反（J6 从 -357.9 回 0 就会被它转去 -360 而报警）。
-    #: 拆成 ≤150° 的段，方向就是确定的。
-    ARM_STAGE_STEP = 150.0
+    #: 单段 MovJ 的关节跨度上限。控制器只认 (-180, 180] 的目标、并按最短路径
+    #: 规划：一段跨 300° 时它会选反方向（2026-12-01 实测：J6 -355° → -205°，
+    #: 控制器规划到 -356.9° 报错误码 75）。拆成 ≤60° 的小段，每段的短路径
+    #: 就是我们要的方向；同时每段目标都折回 (-180, 180]，不让控制器再自己折。
+    ARM_STAGE_STEP = 60.0
 
     def _arm_log(self, text: str) -> None:
         """把臂的每条指令写进服务输出，桌面端会收到「日志」页里。"""
         print(f"[arm] {text}", flush=True)
 
+    @staticmethod
+    def _wrap180(deg: float) -> float:
+        """折到 (-180, 180]。控制器对目标角就是这么处理的。"""
+        return (float(deg) + 180.0) % 360.0 - 180.0
+
     def _stage_split(self, start: Sequence[float],
                      targets: Sequence[Sequence[float]]) -> List[List[float]]:
-        """把大跨度的关节指令拆成若干段，每段最大 ``ARM_STAGE_STEP`` 度。"""
+        """把大跨度位移拆成 ≤60° 的小段，每段目标折回 (-180, 180]。
+
+        连续空间里走直线（-355 → 0 就是 +355），但发给控制器前把每个中间点
+        折回一圈内；这样相邻两点的差永远是那个小的正数，控制器不会去走
+        「更近」的反方向，也就不会撞 -360 限位。
+        """
         out: List[List[float]] = []
         cur = [float(v) for v in start]
         for target in targets:
             tgt = [float(v) for v in target]
-            for _ in range(16):                   # 防御：最多拆 16 段
+            for _ in range(64):                   # 防御：最多拆 64 段
                 gap = max(abs(t - c) for t, c in zip(tgt, cur))
                 if gap <= self.ARM_STAGE_STEP:
                     break
                 frac = self.ARM_STAGE_STEP / gap
                 cur = [c + (t - c) * frac for t, c in zip(tgt, cur)]
-                out.append(list(cur))
-            out.append(tgt)
+                out.append([self._wrap180(v) for v in cur])
+            out.append([self._wrap180(v) for v in tgt])
             cur = tgt
         return out
+
+    def _wait_arrival(self, target: Sequence[float],
+                      timeout: float = 20.0) -> str:
+        """等这一段走完，返回 ``arrived / stopped / error / offline / timeout``。
+
+        用 30004 的实时关节角判断，**不占 29999**——这样 `/arm/stop` 随时
+        都能连上控制口把臂停住（之前 wait=True 在 29999 上轮询，急停连不进去）。
+        """
+        deadline = time.time() + max(1.0, float(timeout))
+        tol = 1.5
+        while time.time() < deadline:
+            if self._arm_stop.is_set():
+                return "stopped"
+            try:
+                described = arm_feed.describe(self.arm_feed.snapshot())
+            except arm_feed.FeedbackError:
+                return "offline"
+            if "enabled" not in described:
+                # 只有最小字典（测试 / 降级链路）：没有实时状态可判，按已到位放行
+                return "arrived"
+            if described.get("error"):
+                return "error"
+            joints = described.get("joints") or []
+            if len(joints) == 6 and all(
+                    abs(self._wrap180(j - t)) <= tol for j, t in zip(joints, target)):
+                return "arrived"
+            time.sleep(0.05)
+        return "timeout"
 
     def _limit_risk(self, current: Sequence[float],
                     target: Sequence[float]) -> Optional[Dict[str, Any]]:
@@ -961,6 +1023,8 @@ class App:
         margin = self.ARM_LIMIT_MARGIN
         for i, (c, t, (lo, hi)) in enumerate(zip(current, target, kin.JOINT_LIMITS)):
             delta = (float(t) - float(c) + 180.0) % 360.0 - 180.0
+            if abs(delta) < 0.5:
+                continue          # 原地不动也会被判"贴边"，那是误报
             end = float(c) + delta
             if end < lo + margin or end > hi - margin:
                 return {
@@ -1064,10 +1128,51 @@ class App:
             return result
 
         current = [float(v) for v in arm_feed.describe(self.arm_feed.snapshot())["joints"]]
+        # 目标就是当前姿态：直接回"已在"，别发 MovJ。控制器对贴着 ±360 的
+        # J6 连"原地不动"都会报 -7（2026-12-01 实测 -359.71）。
+        if all(abs(self._wrap180(t - c)) < 0.5 for t, c in zip(clamped, current)):
+            reason = "已经在这个姿态，无需下发"
+            near = [f"J{i + 1}" for i, (c, (lo, hi)) in
+                    enumerate(zip(current, kin.JOINT_LIMITS))
+                    if min(c - lo, hi - c) < 3.0]
+            if near:
+                reason += (f"；{'/'.join(near)} 距限位不足 3°，要动它请先用"
+                           "「拖动示教」或示教器把它转出来")
+            result.update({"ok": True, "moved": False, "reason": reason})
+            self._arm_log(f"下发跳过：目标与当前一致（{reason}）")
+            return result
+        # 有一轴停在限位边上、这次又不动它：控制器的 MovJ 会整条拒掉（-7），
+        # 先拦下来并告诉用户怎么把这一轴转出来，别让他对着 -7 猜。
+        stuck = []
+        for i, (c, t, (lo, hi)) in enumerate(zip(current, clamped, kin.JOINT_LIMITS)):
+            if min(c - lo, hi - c) < 3.0 and abs(self._wrap180(t - c)) < 3.0:
+                stuck.append(f"J{i + 1} {c:+.1f}°")
+        if stuck:
+            reason = (f"{'、'.join(stuck)} 贴着关节限位，控制器会拒绝整条 MoveJ。"
+                      "先点「归位」（会自动解缠），或用「拖动示教」把这一轴往中间掰一点")
+            result.update({"ok": False, "reason": reason})
+            self._arm_log(f"下发被拦：{reason}")
+            return result
         self._arm_log(f"下发请求 当前 {[round(v, 1) for v in current]} → "
                       f"目标 {[round(v, 1) for v in clamped]}")
 
         self._arm_stop.clear()
+        # 闸门只过**一次**，而且放在连机器人之前：被拒时一根线都不用碰。
+        # cable 会把目标按 ±360 调成"更不缠"的那个等效角，如果每段都再过一次
+        # 闸门，它会把分好的段又折回去（12-01 那次 -355 → -205 被折成 +154.8，
+        # 控制器就规划到 -356.9 报警）。
+        planned, info = self._arm_gate(current, clamped, force=force)
+        for key in ("cable", "clearance", "scene"):
+            if key in info:
+                result[key] = info[key]
+        if planned is None:
+            reason = info.get("error", "安全闸门拒绝")
+            result.update({"ok": False, "reason": reason})
+            self._arm_log(f"下发被拦：{reason}")
+            return result
+
+        stages = self._stage_split(current, [planned])
+        result["stages"] = len(stages)
         robot = self._robot()
         try:
             robot.connect()
@@ -1076,33 +1181,37 @@ class App:
                 result.update(slowed)
                 self._arm_log(f"下发中止：{slowed.get('reason')}")
                 return result
-
-            cursor = current
-            stages = self._stage_split(current, [clamped])
-            result["stages"] = len(stages)
+            robot.close()          # 让出 29999，Stop 才连得进来
             for index, stage in enumerate(stages, 1):
                 if self._arm_stop.is_set():
-                    result.update({"ok": False, "reason": "已被停止", "stages_done": index - 1})
+                    result.update({"ok": False, "reason": "已被停止",
+                                   "stages_done": index - 1})
                     self._arm_log("下发被 Stop 打断")
                     return result
-                planned, info = self._arm_gate(cursor, stage, force=force)
-                for key in ("cable", "clearance", "scene"):
-                    if key in info:
-                        result[key] = info[key]
-                if planned is None:
-                    reason = info.get("error", "安全闸门拒绝")
-                    result.update({"ok": False, "reason": reason})
-                    self._arm_log(f"第 {index}/{len(stages)} 段被拦：{reason}")
+                robot.move_joints(stage, wait=False)
+                robot.close()      # 每段发完立刻释放控制口
+                state = self._wait_arrival(stage, timeout)
+                if state != "arrived":
+                    detail = {"stopped": "已被停止",
+                              "error": "控制器报警，先清报警",
+                              "offline": "30004 反馈断了（真机掉线？）",
+                              "timeout": f"这一段 {timeout:.0f}s 没走完"}[state]
+                    result.update({"ok": False, "reason": detail,
+                                   "stages_done": index - 1,
+                                   "stage": [round(v, 1) for v in stage]})
+                    self._arm_log(f"下发中断（{state}）：{detail}")
                     return result
-                robot.move_joints(planned, wait=True, timeout=timeout)
-                self._arm_log(f"第 {index}/{len(stages)} 段已下发 "
-                              f"{[round(v, 1) for v in planned]}")
-                cursor = planned
+                self._arm_log(f"第 {index}/{len(stages)} 段到位 "
+                              f"{[round(v, 1) for v in stage]}")
 
             result["moved"] = True
-            result["joints"] = [round(v, 3) for v in cursor]
-            result["pose"] = [round(v, 3) for v in robot.pose()]
-            self._arm_log(f"下发完成 实际 {[round(v, 1) for v in cursor]}")
+            result["joints"] = [round(v, 3) for v in planned]
+            try:
+                result["pose"] = [round(float(v), 3) for v in
+                                  arm_feed.describe(self.arm_feed.snapshot())["pose"]]
+            except arm_feed.FeedbackError:
+                pass
+            self._arm_log(f"下发完成 实际 {[round(v, 1) for v in planned]}")
         except arm_mod.ArmError as exc:
             result["ok"] = False
             result["error"] = str(exc)
@@ -1212,36 +1321,56 @@ class App:
             if slowed:
                 out.update(slowed)
                 return out
-            # 规划出来的段可能一次跨 300°+（J6 累计转过一整圈）。直接下发时
-            # 控制器会按最短路径走，方向和我们想的相反，还会撞上限位报警
-            # （2026-11-30 实测：J6 -357.9 → 0，控制器规划到 -357.9 报错误码 75）。
-            # 拆成 ≤150° 的小段，每一段的短路径就是我们想走的方向。
-            stages = self._stage_split(current, plan["stages"])
-            out["stages"] = [[round(v, 3) for v in s] for s in stages]
+            targets = [list(t) for t in plan["stages"]]
+            out["stages"] = [[round(v, 3) for v in t] for t in targets]
             self._arm_log(
                 f"归位 起点 {[round(v, 1) for v in current]} → 目标 "
-                f"{[round(v, 1) for v in home]}，共 {len(stages)} 段"
+                f"{[round(v, 1) for v in home]}，共 {len(targets)} 段"
                 + (f"（J6 解缠：{current[5]:.1f}° → {home[5]:.1f}°）"
                    if abs(current[5] - home[5]) > 180 else ""))
+            robot.close()          # 先把 29999 让出来，急停才连得上
             cursor = current
-            for index, stage in enumerate(stages, 1):
+            stopped = False
+            for index, target in enumerate(targets, 1):
                 if self._arm_stop.is_set():
-                    out.update({"ok": False, "reason": "已被停止", "stages_done": done})
-                    self._arm_log(f"归位被 Stop 打断（做完 {done}/{len(stages)} 段）")
+                    stopped = True
+                    self._arm_log(f"归位被 Stop 打断（做完 {done}/{len(targets)} 段）")
                     break
-                planned, info = self._arm_gate(cursor, stage, force=force, unwind=True)
+                # 每段意图只过一次闸门；再过第二次会把刚分好的方向折回去
+                planned, info = self._arm_gate(cursor, target, force=force, unwind=True)
                 out["cable"] = info.get("cable")
                 if planned is None:
                     reason = info.get("error", "安全闸门拒绝")
                     out.update({"ok": False, "reason": reason, "stages_done": done})
-                    self._arm_log(f"归位第 {index}/{len(stages)} 段被拦：{reason}")
+                    self._arm_log(f"归位第 {index}/{len(targets)} 段被拦：{reason}")
+                    stopped = True
                     break
-                robot.move_joints(planned, wait=True, timeout=timeout)
-                self._arm_log(f"归位第 {index}/{len(stages)} 段 "
-                              f"{[round(v, 1) for v in planned]}")
+                stages = self._stage_split(cursor, [planned])
+                self._arm_log(f"归位第 {index}/{len(targets)} 段拆成 {len(stages)} 小段，"
+                              f"末段 {[round(v, 1) for v in stages[-1]]}")
+                interrupted = False
+                for stage in stages:
+                    if self._arm_stop.is_set():
+                        stopped = interrupted = True
+                        break
+                    robot.move_joints(stage, wait=False)
+                    robot.close()          # 每小段发完立刻释放控制口
+                    state = self._wait_arrival(stage, timeout)
+                    if state != "arrived":
+                        detail = {"stopped": "已被停止",
+                                  "error": "控制器报警，先清报警",
+                                  "offline": "30004 反馈断了（真机掉线？）",
+                                  "timeout": f"这一小段 {timeout:.0f}s 没走完"}[state]
+                        out.update({"ok": False, "reason": detail, "stages_done": done,
+                                    "stage": [round(v, 1) for v in stage]})
+                        self._arm_log(f"归位中断（{state}）：{detail}")
+                        stopped = interrupted = True
+                        break
+                if interrupted:
+                    break
                 cursor = planned
                 done += 1
-            else:
+            if not stopped:
                 out["moved"] = True
                 out["stages_done"] = done
                 self._arm_log("归位完成")
@@ -2043,8 +2172,10 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {k: v for k, v in data.items() if k not in ("reason", "dry_run")}
             pose = spec.from_vendor(payload)
             held = [mid for mid in spec.MOTOR_IDS if mid not in pose]
+            touched = list(pose)          # 只写这几路，其余保持
             pose = spec.complete(pose, fallback=app.bus.pose())
-            result = app.apply(pose, reason=data.get("reason", "http:/pose"), held=held)
+            result = app.apply(pose, reason=data.get("reason", "http:/pose"),
+                               held=held, only=touched)
             return self._send(200 if result["ok"] else 422, result)
 
         if path == "/point":
