@@ -39,10 +39,94 @@ from . import poses as poses_mod
 from . import recorder as rec_mod
 from . import scene as scene_mod
 from . import skills, spec, store, tablescan, trace2d, webui
+from .build import BUILD_ID
 
 # 网页 / JSON 接口的默认端口。新版统一用 8766（旧版是 8765），
 # 两个端口可以同时各起一个服务，互不抢占。
 DEFAULT_PORT = 8766
+
+
+# ---------------------------------------------------------------- 日志
+# 2026-12-01 真机事故：桌面壳退出后服务进程还在跑（孤儿进程），它继承的
+# stdout 是一根**已经没人读的管道**。此后每条 ``print(..., flush=True)`` 都会抛
+# ``OSError: [Errno 22] Invalid argument``——而 ``_arm_log`` 就在 arm_move 的
+# 第一条指令之前，于是「下发 / 停止 / 归位」全部变成 500 + Errno 22，
+# 看着像通信故障，其实是日志把指令打死了。
+#
+# 两条修法一起上：
+#   1. 日志写文件（``desktop/logs/service-YYYYMMDD.log``），管道只是附带的；
+#   2. stdout 包一层不会抛异常的 writer，任何模块的 print 都伤不到请求线程。
+_LOG_LOCK = threading.Lock()
+_LOG_FILE: Optional[Path] = None
+
+
+class _SafeStream:
+    """包一层 stdout/stderr：对端关了管道就静默丢弃，绝不向上抛 OSError。"""
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+
+    def write(self, text: str) -> int:
+        try:
+            return int(self._raw.write(text) or len(text))
+        except Exception:                       # noqa: BLE001 - 日志不许影响业务
+            return len(text)
+
+    def flush(self) -> None:
+        try:
+            self._raw.flush()
+        except Exception:                       # noqa: BLE001
+            pass
+
+    def __getattr__(self, name: str) -> Any:    # isatty / encoding / fileno …
+        return getattr(self._raw, name)
+
+
+def use_safe_streams() -> None:
+    """把 stdout/stderr 换成不抛异常的包装。serve 启动时调用一次。"""
+    import sys
+
+    if not isinstance(sys.stdout, _SafeStream):
+        sys.stdout = _SafeStream(sys.stdout)        # type: ignore[assignment]
+    if not isinstance(sys.stderr, _SafeStream):
+        sys.stderr = _SafeStream(sys.stderr)        # type: ignore[assignment]
+
+
+def set_log_file(path: Optional[Path]) -> None:
+    """指定服务日志文件；``None`` 表示只往 stdout 打。"""
+    global _LOG_FILE
+    with _LOG_LOCK:
+        _LOG_FILE = Path(path) if path else None
+        if _LOG_FILE is not None:
+            try:
+                _LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                _LOG_FILE = None
+
+
+def log_line(text: str) -> None:
+    """服务日志：先落文件，再尽量打到 stdout。任何一步失败都不影响调用方。"""
+    stamp = time.strftime("%H:%M:%S")
+    with _LOG_LOCK:
+        if _LOG_FILE is not None:
+            try:
+                with open(_LOG_FILE, "a", encoding="utf-8") as fh:
+                    fh.write(f"{stamp} {text}\n")
+            except OSError:
+                pass
+    try:
+        print(text, flush=True)
+    except Exception:                           # noqa: BLE001 - 见文件头注释
+        pass
+
+
+def log_traceback(where: str) -> None:
+    """把当前异常栈写进日志文件（stdout 可能已经断了，文件才是底账）。"""
+    import traceback
+
+    body = traceback.format_exc()
+    for line in body.rstrip().splitlines():
+        log_line(f"{where} {line}" if line.strip() else line)
 
 
 class App:
@@ -301,6 +385,11 @@ class App:
         return {
             "ok": True,
             "bus": self.bus.name,
+            # build / pid / started：桌面壳靠它判断「端口上这个服务是不是我刚
+            # 改完的那版代码」。不一致就重启，别拿旧进程验证新修复。
+            "build": BUILD_ID,
+            "pid": os.getpid(),
+            "started": round(self.started_at, 3),
             "uptime_s": round(time.time() - self.started_at, 1),
             "motors": len(spec.MOTORS),
             "root": str(self.dirs.root),
@@ -719,15 +808,17 @@ class App:
 
         这不是硬件急停——真急停请拍下示教器/外部急停按钮。软件停只保证
         「这条指令之后不再往下走」，用来在误操作时抢时间。
+
+        注意：**30004 断了也照样试**。以前开头就 ``_arm_live()`` 一刀切，反馈口
+        掉线时连 Stop() 都不发，而这恰恰是最需要停的时候。反馈口只是"看见"，
+        控制口才是"喊停"。
         """
-        if not self._arm_live():
-            return {"ok": False, "online": False,
-                    "error": "真机不在线（30004 没有数据）"}
         self._arm_stop.set()
+        online = self._arm_live()
         # 控制口同一时刻只允许一个客户端：运动线程每发完一小段就 close()，
         # 但仍有几毫秒的窗口。急停不能因为这个窗口失败，重试几次、连接超时压短。
         last: Optional[Exception] = None
-        for attempt in range(3):
+        for attempt in range(4):
             robot = self._robot()
             try:
                 if hasattr(robot, "timeout"):
@@ -738,7 +829,7 @@ class App:
                 robot.stop()
                 robot.close()
                 self._arm_log(f"已发送 Stop()（第 {attempt + 1} 次连接）")
-                return {"ok": True, "online": True,
+                return {"ok": True, "online": online,
                         "note": "已发送 Stop()，臂应立刻停住"}
             except arm_mod.ArmError as exc:
                 last = exc
@@ -747,9 +838,10 @@ class App:
                 except Exception:
                     pass
                 self._arm_log(f"停止第 {attempt + 1} 次失败：{exc}")
-                time.sleep(0.2)
-        return {"ok": False, "online": True,
-                "error": f"连不上控制口：{last}—— 先确认没有别的程序占着 29999"}
+                time.sleep(0.15)
+        hint = "；立刻拍下示教器上的硬件急停" if not online else "；先确认没有别的程序占着 29999"
+        return {"ok": False, "online": online,
+                "error": f"连不上控制口：{last}{hint}"}
 
     def arm_clear(self) -> Dict[str, Any]:
         """``POST /arm/clear``：清报警。
@@ -956,10 +1048,16 @@ class App:
     #: 控制器规划到 -356.9° 报错误码 75）。拆成 ≤60° 的小段，每段的短路径
     #: 就是我们要的方向；同时每段目标都折回 (-180, 180]，不让控制器再自己折。
     ARM_STAGE_STEP = 60.0
+    #: 每段发完到断开 29999 之间留的间隔。太急着断，有些固件会把「客户端断开」
+    #: 当成撤销队列，动作根本没起来；留 120 ms 让指令先落进算法队列。
+    STAGE_HOLD_S = 0.12
 
     def _arm_log(self, text: str) -> None:
-        """把臂的每条指令写进服务输出，桌面端会收到「日志」页里。"""
-        print(f"[arm] {text}", flush=True)
+        """把臂的每条指令写进服务日志，桌面端会在「日志」页里看到。
+
+        绝对不能让日志把指令打死：走 :func:`log_line`，管道断了也只丢一行日志。
+        """
+        log_line(f"[arm] {text}")
 
     @staticmethod
     def _wrap180(deg: float) -> float:
@@ -990,14 +1088,22 @@ class App:
         return out
 
     def _wait_arrival(self, target: Sequence[float],
-                      timeout: float = 20.0) -> str:
-        """等这一段走完，返回 ``arrived / stopped / error / offline / timeout``。
+                      timeout: float = 20.0,
+                      stall_after: float = 2.5) -> str:
+        """等这一段走完，返回 ``arrived / stopped / error / offline / timeout / stalled``。
 
         用 30004 的实时关节角判断，**不占 29999**——这样 `/arm/stop` 随时
         都能连上控制口把臂停住（之前 wait=True 在 29999 上轮询，急停连不进去）。
+
+        ``stalled`` 是「指令发出去了，但臂一动不动」：29999 每段发完就 close，
+        有些固件会把「客户端断开」当成撤销队列，动作根本没起来。这种情况光等
+        只会等出一个 timeout，所以这里单独判出来，让上层补发一次。
         """
-        deadline = time.time() + max(1.0, float(timeout))
+        start = time.time()
+        deadline = start + max(1.0, float(timeout))
         tol = 1.5
+        base: Optional[List[float]] = None
+        moved = False
         while time.time() < deadline:
             if self._arm_stop.is_set():
                 return "stopped"
@@ -1014,8 +1120,43 @@ class App:
             if len(joints) == 6 and all(
                     abs(self._wrap180(j - t)) <= tol for j, t in zip(joints, target)):
                 return "arrived"
+            if len(joints) == 6:
+                if base is None:
+                    base = list(joints)
+                elif not moved and any(abs(j - b) > 0.4 for j, b in zip(joints, base)):
+                    moved = True
+                if (not moved and time.time() - start > stall_after
+                        and max(abs(self._wrap180(t - j)) for j, t in zip(joints, target)) > 2.0):
+                    return "stalled"
             time.sleep(0.05)
         return "timeout"
+
+    def _run_stage(self, robot: Any, stage: Sequence[float], timeout: float) -> str:
+        """发一小段并等它到位；臂压根没动就补发一次，第二次**握着连接**等它走完。
+
+        第一次发完先留 ``STAGE_HOLD_S`` 再 ``close()``：29999 让出来，急停随时连得
+        进去（这是 /arm/stop 能生效的前提）。万一控制器把「客户端断开」当成撤销
+        队列（表现就是一直 ``stalled``），第二次就不提前关，握着连接等它走完——
+        宁可这一小段期间急停连不进去，也不能让臂不动。
+        """
+        state = "stalled"
+        for attempt in (1, 2):
+            robot.move_joints(stage, wait=False)
+            if attempt == 1:
+                time.sleep(self.STAGE_HOLD_S)
+                robot.close()
+            state = self._wait_arrival(stage, timeout)
+            if state != "stalled":
+                robot.close()
+                return state
+            self._arm_log("这段没动（第 %d 次发送）%s"
+                          % (attempt, "，保持连接再发一次" if attempt == 1
+                             else "，补发也没起"))
+            if self._arm_stop.is_set():
+                robot.close()
+                return "stopped"
+        robot.close()
+        return state
 
     def _limit_risk(self, current: Sequence[float],
                     target: Sequence[float]) -> Optional[Dict[str, Any]]:
@@ -1042,12 +1183,17 @@ class App:
 
     def _arm_gate(self, current: List[float], target: List[float],
                   force: bool = False,
-                  unwind: bool = False) -> Tuple[Optional[List[float]], Dict[str, Any]]:
+                  unwind: bool = False,
+                  floor_mm: Optional[float] = None) -> Tuple[Optional[List[float]], Dict[str, Any]]:
         """下发前的闸门：手腕防缠 + 碰撞间距 + 视觉物体是否过期。
 
         返回 ``(实际要下发的关节角 或 None, 说明)``；``None`` 表示拒绝，原因在
         ``说明["error"]``。抽出来的原因：单步下发（``arm_move``）和组动作
         （``arm_action``）的每一段走的必须是**同一道**闸门，规则只能有一份。
+
+        ``floor_mm``：把这条命令的红线**临时**压到这么多毫米。只给「起点本身
+        已经越线、现在要退出去」用——见 :meth:`arm_move` 里的脱困逻辑。不传就是
+        标准红线。
         """
         info: Dict[str, Any] = {}
         # 手腕防缠：J4/J6 换成「累计扭转更小」的等效角，必要时反方向转。
@@ -1064,8 +1210,11 @@ class App:
             info["limit_risk"] = risk
             return None, info
         # 安全校验用「静态工位 + 相机现在看到的物体」，不是写死的 CELL。
-        path = cell_mod.check_path(current, planned, cell=self.scene.cell())
+        path = cell_mod.check_path(current, planned, cell=self.scene.cell(),
+                                   safe_mm=floor_mm)
         info["clearance"] = path
+        if floor_mm is not None:
+            info["floor_mm"] = round(float(floor_mm), 1)
         scene_now = self.scene.summary()
         info["scene"] = {"count": scene_now["count"],
                          "calibrated": scene_now["calibrated"],
@@ -1085,8 +1234,10 @@ class App:
             return None, info
         if not path["safe"] and not force:
             pair = path.get("pair") or ["", ""]
+            limit_txt = (f"脱困模式临时红线 {floor_mm:.0f} mm" if floor_mm is not None
+                         else f"{cell_mod.SAFE_MM:.0f} mm 红线")
             info["error"] = (f"路径最小间距 {path['min_m'] * 1000:.0f} mm"
-                             f"（{pair[0]} ↔ {pair[1]}），低于 {cell_mod.SAFE_MM:.0f} mm 红线；"
+                             f"（{pair[0]} ↔ {pair[1]}），低于{limit_txt}；"
                              "确定安全可加 force=true")
             return None, info
         return list(planned), info
@@ -1103,6 +1254,36 @@ class App:
         if described["running"]:
             return {"ok": False, "reason": "臂正在运动"}
         return None
+
+    #: 脱困时允许比「现在」再近多少毫米。不设 0：传感器/代理都有几毫米误差，
+    #: 卡在 0 会让本来在原地不动的段也被判「更近了」。
+    ARM_RETREAT_MM = 2.0
+
+    def _retreat_floor(self, current: Sequence[float]) -> Optional[float]:
+        """起点已经越线时返回临时红线（mm），否则 ``None``。
+
+        2026-12-01 现场：手离相机立柱只剩 5.6 mm，于是「归位」被自己的安全模型
+        永久拦住，关节下发也被拦——因为不管往哪走，**起点**就已经低于 30 mm 红线。
+        用户被锁死在那个姿态里，界面上只有一句 HTTP 422。
+
+        归位/转关节本来就是脱困手段，所以起点越线时把红线临时压到「不比现在
+        更近」：允许把臂挪开，仍然不许更贴近。
+        """
+        try:
+            now = cell_mod.clearance(current, cell=self.scene.cell())
+        except Exception as exc:                    # noqa: BLE001 - 自检失败不能拦人
+            self._arm_log(f"间距自检失败：{exc}")
+            return None
+        if not now.get("ok"):
+            return None
+        now_mm = float(now.get("min_m", 1.0)) * 1000.0
+        if now_mm >= cell_mod.SAFE_MM:
+            return None
+        floor = max(1.0, now_mm - self.ARM_RETREAT_MM)
+        pair = now.get("pair") or ["", ""]
+        self._arm_log(f"起点已越线（{pair[0]} ↔ {pair[1]} 只有 {now_mm:.0f} mm），"
+                      f"本次按脱困模式下发：红线临时压到 {floor:.0f} mm")
+        return round(floor, 1)
 
     def arm_move(self, joints: List[float], apply: bool = False,
                  timeout: float = 20.0, force: bool = False) -> Dict[str, Any]:
@@ -1161,7 +1342,10 @@ class App:
         # cable 会把目标按 ±360 调成"更不缠"的那个等效角，如果每段都再过一次
         # 闸门，它会把分好的段又折回去（12-01 那次 -355 → -205 被折成 +154.8，
         # 控制器就规划到 -356.9 报警）。
-        planned, info = self._arm_gate(current, clamped, force=force)
+        floor = self._retreat_floor(current)
+        if floor is not None:
+            result["retreat"] = True
+        planned, info = self._arm_gate(current, clamped, force=force, floor_mm=floor)
         for key in ("cable", "clearance", "scene"):
             if key in info:
                 result[key] = info[key]
@@ -1188,13 +1372,13 @@ class App:
                                    "stages_done": index - 1})
                     self._arm_log("下发被 Stop 打断")
                     return result
-                robot.move_joints(stage, wait=False)
-                robot.close()      # 每段发完立刻释放控制口
-                state = self._wait_arrival(stage, timeout)
+                state = self._run_stage(robot, stage, timeout)
                 if state != "arrived":
                     detail = {"stopped": "已被停止",
                               "error": "控制器报警，先清报警",
                               "offline": "30004 反馈断了（真机掉线？）",
+                              "stalled": "指令发出去了但臂一动不动（补发也没起）——"
+                                         "看控制器是不是不在 TCP 模式",
                               "timeout": f"这一段 {timeout:.0f}s 没走完"}[state]
                     result.update({"ok": False, "reason": detail,
                                    "stages_done": index - 1,
@@ -1237,19 +1421,25 @@ class App:
         now = cell_mod.clearance(cur, cell=self.scene.cell())
         # min_m 是「米」，红线是「毫米」，先换算再比 —— 这里写错过一次，
         # 结果所有正常姿态都被判成"已经撞了"。
-        if now.get("min_m", 1.0) * 1000.0 < cell_mod.SAFE_MM:
-            pair = now.get("pair") or ["", ""]
-            return {"stages": None, "plan": "blocked_now",
-                    "error": ("当前姿态本身就已经越线：%s ↔ %s 只有 %.0f mm"
-                              "（红线 %.0f mm）。先把人/障碍物挪开或手动挪臂，"
-                              "之后才能自动归位。"
-                              % (pair[0], pair[1], now["min_m"] * 1000,
-                                 cell_mod.SAFE_MM))}
+        now_mm = float(now.get("min_m", 1.0)) * 1000.0
+        pair = now.get("pair") or ["", ""]
+        relax: Optional[float] = None
+        note = ""
+        if now_mm < cell_mod.SAFE_MM:
+            # 起点已经越线。以前这里直接回 blocked_now，结果是：手离相机立柱
+            # 5.6 mm 时，归位、关节下发全被自己的安全模型锁死，现场没有出路。
+            # 归位本来就是脱困动作，所以改成「不比现在更近」的退让标准。
+            relax = round(max(1.0, now_mm - self.ARM_RETREAT_MM), 1)
+            note = (f"起点已越线（{pair[0]} ↔ {pair[1]} 只有 {now_mm:.0f} mm，"
+                    f"红线 {cell_mod.SAFE_MM:.0f} mm），按脱困模式规划："
+                    f"整条路径保持不低于 {relax:.0f} mm")
 
-        direct = cell_mod.check_path(cur, home, cell=self.scene.cell())
+        direct = cell_mod.check_path(cur, home, cell=self.scene.cell(), safe_mm=relax)
         if direct.get("ok") and direct.get("safe"):
             return {"stages": [home], "plan": "direct",
-                    "clearance_mm": round(direct["min_m"] * 1000, 1)}
+                    "clearance_mm": round(direct["min_m"] * 1000, 1),
+                    "relaxed_mm": relax, "degraded": relax is not None,
+                    "note": note}
 
         # 直接走不安全：先沿 +Z 垂直抬到桌面以上，再回高位
         p, R = kin.flange(cur)
@@ -1259,13 +1449,21 @@ class App:
             q_lift = kin.ik(target, cur)
             if q_lift is None:
                 continue
-            up = cell_mod.check_path(cur, q_lift, cell=self.scene.cell())
-            over = cell_mod.check_path(q_lift, home, cell=self.scene.cell())
+            up = cell_mod.check_path(cur, q_lift, cell=self.scene.cell(), safe_mm=relax)
+            over = cell_mod.check_path(q_lift, home, cell=self.scene.cell(), safe_mm=relax)
             if up.get("ok") and up.get("safe") and over.get("ok") and over.get("safe"):
                 return {"stages": [q_lift, home], "plan": "lift_first",
                         "lift_mm": lift_mm,
-                        "clearance_mm": round(min(up["min_m"], over["min_m"]) * 1000, 1)}
+                        "clearance_mm": round(min(up["min_m"], over["min_m"]) * 1000, 1),
+                        "relaxed_mm": relax, "degraded": relax is not None,
+                        "note": note}
 
+        if relax is not None:
+            return {"stages": None, "plan": "blocked_now",
+                    "error": (f"起点已经贴着{pair[0]}（只有 {now_mm:.0f} mm），"
+                              "而且找不到一条「不比现在更近」的归位路径。"
+                              "请用「拖动示教」把臂往外掰一点，或用示教器把它挪开，"
+                              "再点归位。")}
         return {"stages": None, "plan": "none",
                 "error": "直接走会撞（最小间距 %.0f mm），垂直抬起也找不到安全路径"
                          % (direct.get("min_m", 0.0) * 1000)}
@@ -1294,6 +1492,9 @@ class App:
             out["lift_mm"] = plan["lift_mm"]
         if plan.get("clearance_mm") is not None:
             out["clearance_mm"] = plan["clearance_mm"]
+        if plan.get("relaxed_mm") is not None:
+            out["relaxed_mm"] = plan["relaxed_mm"]
+            out["degraded"] = True
         if plan.get("stages") is None:
             out.update({"ok": False, "reason": plan.get("error", "找不到安全归位路径")})
             return out
@@ -1305,6 +1506,8 @@ class App:
                           f"规划 {plan.get('plan')}")
             if plan.get("plan") != "direct":
                 out["note"] = "真机下发时会走 %d 段（先垂直抬起再回高位）" % len(plan["stages"])
+            elif plan.get("note"):
+                out["note"] = plan["note"]
             return out
 
         denied = self._arm_precheck()
@@ -1315,6 +1518,7 @@ class App:
         self._arm_stop.clear()
         robot = self._robot()
         done = 0
+        floor = plan.get("relaxed_mm")
         try:
             robot.connect()
             slowed = self._prepare_motion(robot)
@@ -1328,6 +1532,8 @@ class App:
                 f"{[round(v, 1) for v in home]}，共 {len(targets)} 段"
                 + (f"（J6 解缠：{current[5]:.1f}° → {home[5]:.1f}°）"
                    if abs(current[5] - home[5]) > 180 else ""))
+            if plan.get("note"):
+                self._arm_log(str(plan["note"]))
             robot.close()          # 先把 29999 让出来，急停才连得上
             cursor = current
             stopped = False
@@ -1337,7 +1543,8 @@ class App:
                     self._arm_log(f"归位被 Stop 打断（做完 {done}/{len(targets)} 段）")
                     break
                 # 每段意图只过一次闸门；再过第二次会把刚分好的方向折回去
-                planned, info = self._arm_gate(cursor, target, force=force, unwind=True)
+                planned, info = self._arm_gate(cursor, target, force=force,
+                                               unwind=True, floor_mm=floor)
                 out["cable"] = info.get("cable")
                 if planned is None:
                     reason = info.get("error", "安全闸门拒绝")
@@ -1353,13 +1560,12 @@ class App:
                     if self._arm_stop.is_set():
                         stopped = interrupted = True
                         break
-                    robot.move_joints(stage, wait=False)
-                    robot.close()          # 每小段发完立刻释放控制口
-                    state = self._wait_arrival(stage, timeout)
+                    state = self._run_stage(robot, stage, timeout)
                     if state != "arrived":
                         detail = {"stopped": "已被停止",
                                   "error": "控制器报警，先清报警",
                                   "offline": "30004 反馈断了（真机掉线？）",
+                                  "stalled": "指令发出去了但臂一动不动（补发也没起）",
                                   "timeout": f"这一小段 {timeout:.0f}s 没走完"}[state]
                         out.update({"ok": False, "reason": detail, "stages_done": done,
                                     "stage": [round(v, 1) for v in stage]})
@@ -1782,12 +1988,23 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 工具 -------------------------------------------------------------
     def _send(self, code: int, obj: Any) -> None:
+        # 臂的接口习惯用 reason 写人话（"目标贴限位"），前端习惯读 error。
+        # 在这里补齐一次，省得每个分支都写两遍——之前漏了，界面上就只剩
+        # 一句没头没尾的「HTTP 422」。
+        if code >= 400 and isinstance(obj, dict) and not obj.get("error") and obj.get("reason"):
+            obj = {**obj, "error": str(obj["reason"])}
+        if code >= 500:
+            log_line(f"[http] {code} {self.path} {obj.get('error') if isinstance(obj, dict) else obj}")
         body = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 客户端先超时走了（比如急停只等 15 s）。没什么可回的，收摊即可。
+            self.close_connection = True
 
     def _send_html(self, html: str) -> None:
         body = html.encode("utf-8")
@@ -1868,6 +2085,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._route_get()
         except Exception as exc:
+            log_traceback(f"[http] GET {self.path} 500")
             self._send(500, {"ok": False, "error": str(exc)})
 
     def do_POST(self) -> None:
@@ -1876,6 +2094,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send(400, {"ok": False, "error": str(exc)})
         except Exception as exc:
+            # 意外异常不能只回一句 str(exc) 就完事——栈要留在服务日志里，
+            # 否则现场只有一个「[Errno 22] Invalid argument」，无从下手。
+            log_traceback(f"[http] POST {self.path} 500")
             self._send(500, {"ok": False, "error": str(exc)})
 
     def _route_get(self) -> None:
@@ -2643,8 +2864,14 @@ def make_server(app: App, host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> 
 
 
 def serve(app: App, host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> None:  # pragma: no cover
+    # 先保证「日志怎么都写不崩」，再开端口：孤儿进程的 stdout 可能是根死管道，
+    # 真机事故就是它把 /arm/stop 变成 Errno 22 的。
+    use_safe_streams()
+    set_log_file(app.dirs.root / "desktop" / "logs"
+                 / f"service-{time.strftime('%Y%m%d')}.log")
     httpd = make_server(app, host, port)
-    print(f"handlink 服务已启动: http://{host}:{httpd.server_address[1]}")
+    log_line(f"handlink 服务已启动: http://{host}:{httpd.server_address[1]}"
+             f"（build {BUILD_ID}，PID {os.getpid()}）")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

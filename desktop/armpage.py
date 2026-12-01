@@ -419,12 +419,18 @@ class ArmPage(QWidget):
         if not self.active:
             self._say("服务没在运行。", ok=False)
             return
+        # 会真动臂的几条命令不排队：连点「下发/归位」时，后一条只是把同一条
+        # 指令再发一遍，除了多出几条红色提示没有任何好处。
+        once = tag in ("move", "home", "action", "enable")
+        if once and self.client.busy(tag):
+            self.logLine.emit(f"[arm] 忽略重复请求 {path}（上一条还没回）")
+            return
         brief = ", ".join(f"{k}={v}" for k, v in body.items()
                           if k in ("joints", "apply", "on", "name"))
         self.logLine.emit(f"[arm] → {path} {brief}"[:220])
-        self.client.post(path, body, tag, timeout=timeout)
+        self.client.post(path, body, tag, timeout=timeout, skip_if_busy=once)
 
-    def _log_reply(self, tag: str, ok: bool, payload: dict) -> None:
+    def _log_reply(self, tag: str, ok: bool, status: int, payload: dict) -> None:
         if tag not in ("move", "home", "preview", "enable", "action", "pose_save",
                        "pose_del"):
             return
@@ -437,10 +443,10 @@ class ArmPage(QWidget):
             self.logLine.emit(f"[arm] ← {tag} 成功{extra}")
         else:
             self.logLine.emit(
-                f"[arm] ← {tag} 失败：{describe_failure(payload, 0)}")
+                f"[arm] ← {tag} 失败：{describe_failure(payload, status)}")
 
     def _on_response(self, tag: str, ok: bool, status: int, payload: dict) -> None:
-        self._log_reply(tag, ok, payload)
+        self._log_reply(tag, ok, status, payload)
         if tag == "state":
             if ok:
                 self._apply_state(payload)
@@ -684,7 +690,13 @@ class ArmPage(QWidget):
             self.status.setStyleSheet("color:#FF99A4;" if isDarkTheme()
                                       else "color:#A4262C;")
         if not ok:
-            # 失败时再弹一条，并留 8 秒
+            # 同一句话 6 秒内只弹一次：真机上一个失败往往被连点/连发好几遍，
+            # 之前会叠出四五条一模一样的红条，把面板整个盖住。
+            now = time.time()
+            last_text, last_at = getattr(self, "_fail_toast", ("", 0.0))
+            if text == last_text and now - last_at < 6.0:
+                return
+            self._fail_toast = (text, now)
             InfoBar.error("操作没成功", text, duration=8000, isClosable=True,
                           position=InfoBarPosition.TOP_RIGHT, parent=self.window())
 

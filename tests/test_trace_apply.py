@@ -82,7 +82,8 @@ class TestTraceHoming(unittest.TestCase):
             mock.patch.object(self.app, "_arm_live", return_value=True),
             mock.patch.object(self.app, "_arm_precheck", return_value=None),
             mock.patch.object(self.app, "_arm_gate",
-                              side_effect=lambda cur, tgt, force=False, unwind=False: (list(tgt), {})),
+                              side_effect=lambda cur, tgt, force=False, unwind=False,
+                              floor_mm=None: (list(tgt), {})),
             mock.patch.object(service.arm_feed, "describe",
                               return_value={"joints": [0.0] * 6,
                                             "pose": [300.0, -300.0, 300.0, 180.0, 0.0, 0.0]}),
@@ -350,7 +351,8 @@ class TestArmHome(unittest.TestCase):
             mock.patch.object(self.app, "_arm_live", return_value=True),
             mock.patch.object(self.app, "_arm_precheck", return_value=None),
             mock.patch.object(self.app, "_arm_gate",
-                              side_effect=lambda cur, tgt, force=False, unwind=False: (list(tgt), {})),
+                              side_effect=lambda cur, tgt, force=False, unwind=False,
+                              floor_mm=None: (list(tgt), {})),
             mock.patch.object(service.arm_feed, "describe",
                               return_value={"joints": [0.0] * 6}),
             mock.patch.object(arm_mod, "DobotArm", FakeRobot),
@@ -413,13 +415,31 @@ class TestHomeStages(unittest.TestCase):
             self.assertEqual([round(v, 3) for v in plan["stages"][-1]],
                              [round(v, 3) for v in self.cfg.home_joints])
 
-    def test_already_colliding_is_reported_not_attempted(self):
-        """起点已经贴在桌面上时，不能硬走。"""
+    def test_already_colliding_uses_retreat_mode(self):
+        """起点已经贴在桌面上：按「不比现在更近」的退让标准放行，而不是一律拒绝。
+
+        2026-12-01 真机：手离相机立柱 5.6 mm，归位和关节下发全被自身的 30 mm
+        红线拦住，用户被锁死在那一个姿态里，界面上只剩「HTTP 422」。归位本来
+        就是脱困手段，所以起点越线时把红线临时压到「现在 − 2 mm」。
+        """
         q = self._entry_pose(0.0, -480.0, 20.0)
+        now_mm = cell.clearance(q)["min_m"] * 1000
+        self.assertLess(now_mm, cell.SAFE_MM, "这个姿态本来就该判越线")
+
         plan = self.app.home_stages(q, self.cfg)
-        self.assertIsNone(plan.get("stages"))
-        self.assertEqual(plan["plan"], "blocked_now")
-        self.assertIn("mm", plan["error"])
+        self.assertIsNotNone(plan.get("stages"), plan.get("error"))
+        self.assertTrue(plan.get("degraded"))
+        floor = plan["relaxed_mm"]
+        self.assertGreaterEqual(floor, 1.0)
+        self.assertLess(floor, cell.SAFE_MM)
+        # 每一段都得守住退让红线：可以挪开，但不许更贴近
+        prev = q
+        for stage in plan["stages"]:
+            path = cell.check_path(prev, stage, safe_mm=floor)
+            self.assertTrue(path["safe"],
+                            "最小间距 %.1f mm 低于退让红线 %.1f mm"
+                            % (path["min_m"] * 1000, floor))
+            prev = stage
 
     def test_clearance_units_are_millimetres(self):
         """min_m 是米、SAFE_MM 是毫米，比错过一次会把正常姿态全判死。"""

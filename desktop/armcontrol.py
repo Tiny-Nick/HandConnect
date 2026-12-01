@@ -67,6 +67,13 @@ class ArmControlPanel(SimpleCardWidget):
         self._speed_timer.setInterval(320)
         self._speed_timer.timeout.connect(self._push_speed)
 
+        # 停止按钮按下去会先置灰，等响应回来再恢复。万一响应根本没回来
+        # （服务忙/超时），兜底把它解回来——急停按钮不能自己锁死自己。
+        self._stop_guard = QTimer(self)
+        self._stop_guard.setSingleShot(True)
+        self._stop_guard.setInterval(16000)
+        self._stop_guard.timeout.connect(lambda: self.btnStop.setEnabled(self._online))
+
         self.client.response.connect(self._on_response)
 
     # ------------------------------------------------------------ 界面
@@ -287,6 +294,7 @@ class ArmControlPanel(SimpleCardWidget):
         # 服务端要开一次 29999（运动线程每段都会 close，但有几毫秒窗口），
         # 所以超时给宽一点；成败由响应统一回报，别先报"已发送"。
         self.btnStop.setEnabled(False)
+        self._stop_guard.start()
         self.client.post("/arm/stop", {}, "stop", timeout=15.0)
 
     def clear_alarm(self) -> None:
@@ -342,8 +350,11 @@ class ArmControlPanel(SimpleCardWidget):
                 self.notice.emit(f"速度设置失败：{describe_failure(payload, status)}", False)
             return
         if tag == "stop":
+            self._stop_guard.stop()
+            self.btnStop.setEnabled(self._online)
             self.notice.emit("已停止。" if ok else
                              f"停止失败：{describe_failure(payload, status)}", ok)
+            self._refresh()
             return
         if tag == "clear":
             if ok:

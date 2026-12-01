@@ -130,16 +130,31 @@ class ServiceClient(QObject):
 
 
 def describe_failure(payload: Dict[str, Any], status: int) -> str:
-    """把接口返回翻译成一句能给人看的话。"""
+    """把接口返回翻译成一句能给人看的话。
+
+    服务端有两套习惯：机械手那边写 ``error``，协作臂那边写 ``reason``（人话，
+    比如"这一段贴限位"）。以前只认 error，于是臂的所有拒绝在界面上都退化成
+    一句没头没尾的「HTTP 422」——先都看上，再兜底。
+    """
     issues = payload.get("issues") or []
     if issues and isinstance(issues, list):
         first = issues[0]
         if isinstance(first, dict) and first.get("message"):
             return str(first["message"])
-    for key in ("error", "detail"):
+    for key in ("error", "reason", "detail", "message"):
         value = payload.get(key)
-        if value:
-            return str(value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, list) and value:
+            # pydantic 风格的 422：[{"loc": [...], "msg": "..."}]
+            head = value[0]
+            if isinstance(head, dict):
+                msg = head.get("msg") or head.get("message")
+                if msg:
+                    loc = head.get("loc")
+                    if isinstance(loc, (list, tuple)) and loc:
+                        return f"{msg}（{'.'.join(str(v) for v in loc)}）"
+                    return str(msg)
     if status:
-        return f"HTTP {status}"
+        return f"HTTP {status}（服务没给原因，看桌面「日志」页的服务日志）"
     return "未知错误"

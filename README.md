@@ -205,6 +205,8 @@ python demo/render_poses.py   # 把姿态渲染成 demo/poses.png（需要 Pillo
 | POST | `/arm/cable/mark` | 把当前姿态标记为「没缠」的基准，累计清零 |
 | POST | `/arm/attach` | `{"ip":"192.168.5.1"}` 重连 30004（页面上的「重连真机」） |
 | POST | `/arm/enable` | `{"on":true,"speed":20}` 上/下使能；按 30004 复核，不在线 / 报警 / 急停 / 运动中拒绝 |
+| POST | `/arm/home` | 归位：先算不撞路径（必要时先垂直抬起），再按 ≤60° 小段下发；起点已越线时按「不比现在更近」的脱困标准放行 |
+| POST | `/arm/stop` | 软急停：重试 4 次打开 29999 发 `Stop()`；30004 掉线也照发（反馈只是"看得见"，控制口才是"喊停"） |
 | GET | `/arm/poses` | 已保存的姿态（关节角 + 末端位姿 + 文件路径） |
 | POST | `/arm/poses` | `{"name":"桌面抓取","joints":[...]}` 保存；`joints` 不给就存「现在这个姿态」，名字留空自动编号，重名覆盖 |
 | POST | `/arm/poses/delete` | `{"name":"桌面抓取"}` 删掉一个保存的姿态 |

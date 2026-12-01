@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import webbrowser
 from dataclasses import dataclass
@@ -78,6 +79,112 @@ def http_json(url: str, timeout: float = 0.6) -> Optional[Dict[str, Any]]:
 
 def service_health(port: int, timeout: float = 0.5) -> Optional[Dict[str, Any]]:
     return http_json(f"http://127.0.0.1:{port}/health", timeout=timeout)
+
+
+def engine_build() -> str:
+    """桌面壳自己这版 ``handlink`` 的构建指纹，用来和服务端 ``/health`` 对。"""
+    try:
+        from handlink.build import BUILD_ID
+    except Exception:                       # noqa: BLE001 - 拿不到就不比
+        return ""
+    return str(BUILD_ID)
+
+
+def is_stale(health: Dict[str, Any]) -> bool:
+    """端口上那个服务是不是「不是我这一次启动的这版代码」。
+
+    旧服务压根没有 build 字段，也要算旧——2026-12-01 就是这种情况：改好的
+    下发/停止逻辑一行没跑，用户对着旧进程的报错说「还是不行」。
+    """
+    mine = engine_build()
+    if not mine:
+        return False
+    return str(health.get("build") or "") != mine
+
+
+def pid_on_port(port: int) -> int:
+    """按端口找正在监听的进程号（旧服务的 ``/health`` 里没有 pid 字段时用）。
+
+    只查本机 TCP LISTENING，优先 127.0.0.1。找不到返回 0。
+    """
+    port = int(port)
+    if os.name != "nt":
+        lsof = shutil.which("lsof")
+        if not lsof:
+            return 0
+        try:
+            out = subprocess.run([lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=4).stdout.decode("utf-8", "replace")
+        except Exception:                       # noqa: BLE001
+            return 0
+        for line in out.split():
+            if line.strip().isdigit():
+                return int(line.strip())
+        return 0
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW,
+                             timeout=5).stdout.decode("utf-8", "replace")
+    except Exception:                           # noqa: BLE001
+        return 0
+    fallback = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        local, state, pid = parts[1], parts[3].upper(), parts[4]
+        if state != "LISTENING" or local.rsplit(":", 1)[-1] != str(port):
+            continue
+        try:
+            candidate = int(pid)
+        except ValueError:
+            continue
+        if local.startswith("127.0.0.1"):
+            return candidate
+        fallback = fallback or candidate
+    return fallback
+
+
+def kill_pid(pid: int, timeout: float = 4.0) -> bool:
+    """结束一个本机进程（只用于「端口上跑的是旧代码的 handlink 服务」）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+        # Windows 上 taskkill 已经同步做完了；进程是不是真没了用
+        # ``wait_port_free`` 验（os.kill(pid, 0) 在 Windows 不可靠）
+        return True
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)                 # 还在？继续等
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def wait_port_free(port: int, timeout: float = 5.0) -> bool:
+    """等端口上的服务真的退出（kill 之后端口释放有延迟）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not tcp_reachable("127.0.0.1", port, timeout=0.25):
+            return True
+        time.sleep(0.15)
+    return False
 
 
 def tcp_reachable(host: str, port: int, timeout: float = 0.45) -> bool:

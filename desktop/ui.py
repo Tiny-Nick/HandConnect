@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -383,6 +384,13 @@ class OverviewPage(QWidget):
 
     # ------------------------------------------------------------ 事件
     def _on_notice(self, text: str, ok: bool) -> None:
+        # 同一句失败提示 6 秒内只弹一次：连点按钮时不该叠一屏红条。
+        if not ok:
+            now = time.time()
+            last_text, last_at = getattr(self, "_notice_stamp", ("", 0.0))
+            if text == last_text and now - last_at < 6.0:
+                return
+            self._notice_stamp = (text, now)
         if ok:
             InfoBar.success("完成", text, parent=self, duration=2600,
                             position=InfoBarPosition.TOP_RIGHT)
@@ -834,14 +842,33 @@ class MainWindow(FluentWindow):
 
         health = runtime.service_health(port)
         if health:
-            self.manager.external = True
-            self._on_log(f"[shell] 端口 {port} 已有 handlink 服务在运行，直接接管监控。")
-            self.overview.set_service_state("running", f"端口 {port} 已有外部服务")
-            self._ensure_poller(port)
-            self._sync_pages(port, True)
-            if self.cfg.get("auto_open"):
-                self.open_console()
-            return
+            # 端口上有服务不代表是**这版**服务：桌面壳关掉后子进程会留下来，
+            # 第二天再打开就连到了昨天的代码，改过的逻辑一行没跑。这里对一下
+            # 构建指纹，旧的就结束掉重开，然后才继续。
+            if runtime.is_stale(health):
+                # 旧服务的 /health 里没有 pid，只能按端口反查进程
+                old_pid = int(health.get("pid") or 0) or runtime.pid_on_port(port)
+                self._on_log(
+                    f"[shell] 端口 {port} 上的服务是旧代码"
+                    f"（build {health.get('build') or '更早的版本'} ≠ "
+                    f"{runtime.engine_build()}，PID {old_pid}），先结束它再重新启动。")
+                if old_pid:
+                    runtime.kill_pid(old_pid)
+                if runtime.wait_port_free(port, 6.0):
+                    health = None
+                    self.manager.external = False
+                else:
+                    self._on_log(f"[shell] 旧服务没能结束（端口 {port} 仍被占用），"
+                                 "只能接管监控——功能可能不是最新的。")
+            if health:
+                self.manager.external = True
+                self._on_log(f"[shell] 端口 {port} 已有 handlink 服务在运行，直接接管监控。")
+                self.overview.set_service_state("running", f"端口 {port} 已有外部服务")
+                self._ensure_poller(port)
+                self._sync_pages(port, True)
+                if self.cfg.get("auto_open"):
+                    self.open_console()
+                return
 
         if self.cfg.get("mode") != "sim":
             self._on_log("[shell] 正在探测设备…")
