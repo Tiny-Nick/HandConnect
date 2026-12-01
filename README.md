@@ -64,6 +64,24 @@ pkg/
 
 ## 3. 快速开始
 
+### 3.0 只用界面：下载安装包（推荐给社团成员）
+
+到 [Releases](https://github.com/Tiny-Nick/HandConnect/releases) 下载
+**`HandLink-Setup-1.0.0.exe`**（约 75 MB），双击安装即可：
+
+- **不需要管理员权限**，装到 `%LOCALAPPDATA%\Programs\HandLink`，开始菜单和桌面（可选）
+  各有一个快捷方式；
+- 安装包**自带 Python 3.13 / PySide6 / opencv**，机器上不用装 Python，也不用装依赖；
+- 首次运行会被 SmartScreen 拦一下（exe 没有代码签名）：**更多信息 → 仍要运行**；
+- 配置、日志、保存的点位都在 `%LOCALAPPDATA%\HandLink`，升级不会丢；卸载时会问一句
+  要不要连它一起删；
+- 没有接硬件也能用：自动退回仿真总线 + 仿真臂，三维视图、关节拖动、示例动作都正常。
+
+真机另外需要：ZLG USBCAN 适配器驱动、电脑与机械臂同网段（默认 `192.168.5.x`），
+在「设置」里把模式切成 `can` / 填臂的 IP。
+
+下面这些命令是给**开发/调试**用的，装了安装包就不必再看。
+
 ```bash
 python -m handlink scan                      # 这台电脑有什么硬件
 python -m handlink limits                    # 电机限位表（来自手册）
@@ -110,6 +128,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\launcher\build.ps1
 `*.exe` 不进版本库（见 `.gitignore`），要公开发布请挂到 GitHub Release。
 
 未签名的 exe 第一次运行可能被 SmartScreen 拦一下，点「更多信息 → 仍要运行」即可。
+
+#### 3.1.2 自己打安装包（维护者）
+
+给同学的安装包不是上面那个 7 MB 启动器，而是把 Python / Qt / opencv 一起打进去的
+整包，再用 Inno Setup 压成 exe：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\pack\build_bundle.ps1    # dist\HandLink，266 MB
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\pack\build_installer.ps1 # dist\HandLink-Setup-1.0.0.exe，75 MB
+```
+
+第一次需要装 Inno Setup（只装一次，不需要管理员）：
+`winget install --id JRSoftware.InnoSetup.7 -e -s winget -i`，或从
+[jrsoftware.org](https://jrsoftware.org/isdl.php) 下载。
+
+产物是**免安装 UAC** 的 per-user 安装包（`PrivilegesRequired=lowest`）；`build_installer.ps1`
+找不到 ISCC 时会提示怎么装，也可以用 `-Iscc <路径>` 指定。发布时把 `dist\HandLink-Setup-*.exe`
+挂到 Release 即可：
+
+```bash
+gh release create v1.0.0 dist/HandLink-Setup-1.0.0.exe --title "HandLink 控制台 v1.0.0" --notes-file ...
+```
 
 它负责起停服务、
 自动探测 CAN / 协作臂，看日志，并且把日常控制都放在首页：协作臂的速度倍率 / 使能 /

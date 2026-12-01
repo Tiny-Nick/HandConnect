@@ -27,14 +27,45 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QObject, QThread, Signal
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = ROOT / "desktop" / "config.json"
-LOG_DIR = ROOT / "desktop" / "logs"
+
+
+def is_frozen() -> bool:
+    """是不是 PyInstaller 打出来的 exe（安装版走这条）。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_dir() -> Path:
+    """**程序**目录：只读资源（STL、URDF、CAN 驱动库）从这儿找。
+
+    源码运行 = 仓库根；冻结后 = exe 所在目录（onedir 的 ``HandLink.exe`` 旁边）。
+    """
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return ROOT
+
+
+def data_dir() -> Path:
+    """**数据**目录：config / logs / points / tracks 这些要写的东西。
+
+    安装版不能往 Program Files 里写，所以用 ``%LOCALAPPDATA%\\HandLink``；
+    源码运行仍然留在仓库里（和以前完全一样）。
+    """
+    if not is_frozen():
+        return ROOT
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "HandLink"
+
+
+APP_DIR = app_dir()
+DATA_DIR = data_dir()
+CONFIG_PATH = DATA_DIR / "desktop" / "config.json"
+LOG_DIR = DATA_DIR / "desktop" / "logs"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "auto",              # auto | sim | can
     "port": 8766,
     "arm_ip": "192.168.5.1",
-    "data_root": str(ROOT),
+    "data_root": str(DATA_DIR),
     "auto_start": True,
     # 默认**不**自动拉起浏览器：网页是可以留的入口，但每次开机弹一个 Edge 窗口
     # 很烦，而且大部分操作在原生界面里已经能做。要的话到设置里打开。
@@ -42,6 +73,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "edge_app": True,
     "minimize_to_tray": True,
 }
+
+if is_frozen():
+    # 臂的姿态存档默认落在包内 config/，安装版那是只读区（升级还会被覆盖）。
+    # 用 handlink 现成的环境变量挪到用户数据目录，服务子进程会继承。
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    os.environ.setdefault("HANDLINK_ARM_POSES", str(DATA_DIR / "arm_poses.json"))
 
 
 # ------------------------------------------------------------------ 配置
@@ -206,8 +246,14 @@ def detect_can(project_root: Path = ROOT) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001
         return False, f"无法载入 handlink：{exc}"
 
+    # 驱动只有 32 KB，安装版跟着程序走（{app}\pkg\LG-603\...\ECanVci64.dll）；
+    # 源码运行时还在仓库根的 pkg/ 下。两处都找。
+    dll = None
     try:
-        dll = hardware.find_can_dll(project_root / "pkg")
+        for base in (Path(project_root) / "pkg", APP_DIR / "pkg"):
+            dll = hardware.find_can_dll(base)
+            if dll:
+                break
     except Exception as exc:  # noqa: BLE001
         return False, f"查找 CAN 驱动失败：{exc}"
     if not dll:
@@ -238,12 +284,18 @@ class LaunchPlan:
 def plan_launch(cfg: Dict[str, Any]) -> LaunchPlan:
     """按配置组装 serve 参数，并给出探测摘要。"""
     port = int(cfg.get("port") or 8766)
-    root = Path(str(cfg.get("data_root") or ROOT))
+    root = Path(str(cfg.get("data_root") or DATA_DIR))
     mode = str(cfg.get("mode") or "auto")
     arm_ip = str(cfg.get("arm_ip") or "").strip()
 
-    args = [sys.executable, "-u", "-m", "handlink", "--root", str(root),
-            "serve", "--host", "127.0.0.1", "--port", str(port)]
+    if is_frozen():
+        # 安装版没有 python.exe：拿 exe 自己当解释器，--serve 在 entry 里分派给
+        # handlink.cli（不加载 Qt，服务进程不背 PySide6 的启动开销）。
+        args = [sys.executable, "--serve", "--root", str(root),
+                "serve", "--host", "127.0.0.1", "--port", str(port)]
+    else:
+        args = [sys.executable, "-u", "-m", "handlink", "--root", str(root),
+                "serve", "--host", "127.0.0.1", "--port", str(port)]
 
     can_ok, can_detail = (False, "")
     arm_ok, arm_detail = (False, "")

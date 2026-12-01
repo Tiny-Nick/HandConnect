@@ -19,7 +19,26 @@ PATTERN = "*.py"
 
 
 def fingerprint(root: Path | str | None = None) -> str:
-    """返回 ``handlink/*.py`` 的短指纹（12 位十六进制）。"""
+    """返回构建指纹（12 位十六进制）。
+
+    * 源码运行：``handlink/*.py`` 的大小 + 修改时间；
+    * 打包后的 exe：**内容**哈希（7 MB，约 30 ms，每个进程只算一次）。用内容
+      而不是时间戳，是因为安装/拷贝会改 mtime——同一个安装包装到两台机器上应该
+      是同一个 build，否则两边会互相把对方的服务判成"旧版本"踢掉。
+    """
+    import sys
+
+    if root is None and getattr(sys, "frozen", False):
+        exe = Path(sys.executable)
+        digest = hashlib.sha1()
+        try:
+            with open(exe, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+        except OSError:
+            return "unknown"
+        return digest.hexdigest()[:12]
+
     base = Path(root) if root is not None else Path(__file__).resolve().parent
     digest = hashlib.sha1()
     try:

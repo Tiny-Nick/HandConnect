@@ -53,8 +53,13 @@ python -m pip install -i https://mirrors.aliyun.com/pypi/simple PySide6 PySide6-
 
 ## 运行
 
-**双击仓库根目录的 `HandLink.exe`**（生成过一次之后）——不弹黑框、不跑检查，直接出窗口。
-它是个 PyInstaller 打包的启动器（`tools/launcher/`）：向上找到项目根，优先用
+**同学用：直接下安装包。** [Releases](https://github.com/Tiny-Nick/HandConnect/releases)
+里的 `HandLink-Setup-1.0.0.exe` 自带 Python / Qt / opencv，双击装完就能用，不需要管理员，
+也不需要本机有 Python。装到 `%LOCALAPPDATA%\Programs\HandLink`，用户数据在
+`%LOCALAPPDATA%\HandLink`。
+
+**自己从源码跑：双击仓库根目录的 `HandLink.exe`**（生成过一次之后）——不弹黑框、不跑检查，
+直接出窗口。它是个 PyInstaller 打包的启动器（`tools/launcher/`）：向上找到项目根，优先用
 `.venv\Scripts\pythonw.exe` 起 `-m desktop`，自己等 4 秒确认没崩就退出。`.venv` 不存在
 或进程秒退时，它会弹框说明原因，并能一键调起安装脚本。
 
@@ -194,6 +199,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File desktop\launch.ps1 -Check
 
 `desktop/logs/shell-YYYYMMDD.log`，服务输出和桌面壳自己的提示都写在这里。
 界面上的「日志」页是同一份内容的实时视图，超过 3000 行会截断显示，文件不截断。
+
+**安装版的日志在 `%LOCALAPPDATA%\HandLink\desktop\logs`**（程序目录是只读的，见
+`runtime.data_dir()`），文件名规则完全一样。
 
 服务进程自己另外落一份 `desktop/logs/service-YYYYMMDD.log`（`handlink/service.py`
 的 `log_line()`）：桌面壳关掉、管道断了以后，shell 日志就收不到了，那份文件还在写。
