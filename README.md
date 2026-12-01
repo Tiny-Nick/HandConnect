@@ -90,9 +90,28 @@ python -m handlink mic --test --seconds 2    # 试录 2 秒，看峰值
 
 ### 3.1 桌面控制台（可选，PySide6）
 
-双击仓库根目录的 `启动HandLink控制台.bat`。脚本会自己挑解释器：优先用项目里的
+**双击 `HandLink.exe` 就行**（生成过一次之后）。它是个 7 MB 的启动器：找到项目里的
+`.venv`，用 `pythonw -m desktop` 把控制台拉起来，**不弹黑框、不跑 PowerShell 检查**，
+自己等 4 秒确认没崩就退出。第一次用之前要先生成（见 3.1.1）；`.venv` 不存在时它会
+弹框问你要不要运行安装脚本。
+
+第一次（或换机器后）仍然双击 `启动HandLink控制台.bat`：它自己挑解释器，优先用项目里的
 `.venv`，没有就问你一句，自动建环境并把 PySide6、opencv 装上（不动系统 Python）。
-命令行起也行：`.venv\Scripts\python.exe -m desktop`。它负责起停服务、
+装完就能用 `HandLink.exe` 直达。命令行起也行：`.venv\Scripts\python.exe -m desktop`。
+
+#### 3.1.1 生成 / 更新 HandLink.exe
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\launcher\build.ps1
+```
+
+产物是仓库根目录的 `HandLink.exe`（约 7 MB，带图标和版本信息）。它**不含 PySide6**，
+启动的是同一份 `.venv`，所以发给同学时要么连 `.venv` 一起拷，要么让对方跑一次 bat。
+`*.exe` 不进版本库（见 `.gitignore`），要公开发布请挂到 GitHub Release。
+
+未签名的 exe 第一次运行可能被 SmartScreen 拦一下，点「更多信息 → 仍要运行」即可。
+
+它负责起停服务、
 自动探测 CAN / 协作臂，看日志，并且把日常控制都放在首页：协作臂的速度倍率 / 使能 /
 归位 / 停止 / 拖动示教 / 清报警，灵巧手的快捷动作，四张状态卡和最近输出。
 手部控制、摄像头、三维机械臂各自有独立页面，全部原生 Qt 控件，三维用

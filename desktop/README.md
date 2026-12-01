@@ -53,13 +53,28 @@ python -m pip install -i https://mirrors.aliyun.com/pypi/simple PySide6 PySide6-
 
 ## 运行
 
-双击仓库根目录的 **`启动HandLink控制台.bat`** 就行。它会按顺序找解释器：项目内
+**双击仓库根目录的 `HandLink.exe`**（生成过一次之后）——不弹黑框、不跑检查，直接出窗口。
+它是个 PyInstaller 打包的启动器（`tools/launcher/`）：向上找到项目根，优先用
+`.venv\Scripts\pythonw.exe` 起 `-m desktop`，自己等 4 秒确认没崩就退出。`.venv` 不存在
+或进程秒退时，它会弹框说明原因，并能一键调起安装脚本。
+
+第一次（或换机器后）仍然双击 **`启动HandLink控制台.bat`**：它会按顺序找解释器：项目内
 `.venv` → 系统里已装好依赖的 Python → 都没有就问你一句，自动建 `.venv` 装依赖。
 想从命令行起：
 
 ```bash
 .venv\Scripts\python.exe -m desktop
 ```
+
+重新生成 exe（改了启动器、换图标、或要发给同学）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\launcher\build.ps1
+```
+
+`*.exe` 不进版本库。启动器**不打包 PySide6**：它调用同一份 `.venv`，所以拷给别人时要么
+连 `.venv` 一起给（体积大），要么让对方跑一次 bat。图标由 `tools/launcher/make_icon.py`
+用 Qt 现画（不依赖 Pillow）。
 
 （装在全局环境里的话 `python -m desktop` 也行。）
 
